@@ -1,4 +1,4 @@
-# Planta eólica didática para teste de controladores (HIL)
+# Bancada didática HIL para simulação e controle de uma turbina eólica
 
 Modelo em C de uma turbina eólica de 1,5 MW, usado como planta simulada em uma bancada
 *Hardware-in-the-Loop* para ensino de automação industrial. A planta roda em um
