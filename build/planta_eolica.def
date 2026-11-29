@@ -1,0 +1,9 @@
+LIBRARY planta_eolica
+EXPORTS
+    inicializar_planta
+    resetar_planta
+    carregar_parametros_arquivo
+    obter_status_parametros_arquivo
+    obter_parametros_ativos
+    obter_textos
+    simular_planta
