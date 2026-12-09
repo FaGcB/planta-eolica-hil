@@ -16,132 +16,266 @@ Este repositório acompanha o Trabalho de Conclusão de Curso de Fernando August
                                                     Controlador Modicon M262 (controle)
 ```
 
-O mesmo arquivo-fonte gera dois alvos: uma biblioteca para o VxWorks do CompactRIO (`.out`)
-e uma DLL para Windows (testes no PC com LabVIEW).
+O mesmo arquivo-fonte gera dois alvos: uma DLL para Windows (testes no PC com LabVIEW)
+e uma biblioteca para o VxWorks do CompactRIO (`.out`).
 
-## Conteúdo
+---
 
-| Pasta/arquivo | Descrição |
+## Por onde começar
+
+Escolha até onde você quer chegar. Cada etapa só depende das anteriores.
+
+| Etapa | O que você consegue | Precisa de | Tempo |
+|---|---|---|---|
+| [1. Testar o modelo no PC](#etapa-1--testar-o-modelo-no-pc) | Ver a planta respondendo, em CSV | Um compilador C (`gcc`) | ~10 min |
+| [2. Rodar no LabVIEW do PC](#etapa-2--rodar-no-labview-do-pc) | Planta simulada no LabVIEW, sem hardware | MinGW 32 bits e LabVIEW 32 bits | ~1 h |
+| [3. Rodar no CompactRIO](#etapa-3--rodar-no-compactrio) | Planta em tempo real no cRIO | cRIO-9024 e o toolchain VxWorks da NI | ~meio dia |
+| [4. Fechar a malha com o CLP](#etapa-4--fechar-a-malha-com-o-clp) | Bancada HIL completa | Modicon M262 e a fiação de ±10 V / 24 V | depende da fiação |
+
+Se você só quer entender o modelo, faça a etapa 1 e leia [Como o modelo funciona](#como-o-modelo-funciona).
+
+---
+
+## O que tem no repositório
+
+| Pasta/arquivo | Para que serve |
 |---|---|
-| `src/planta_eolica.c`, `src/planta_eolica.h` | Modelo da planta (C puro, sem estruturas) e a interface das funções |
-| `dados/parametros.txt` | Parâmetros físicos que podem ser carregados em tempo de execução |
-| `build/planta_eolica.def` | Lista de funções exportadas da DLL |
-| `build/build_windows.bat` | Gera a DLL de 32 bits com MinGW |
-| `tools/compilar_vxworks.py` | Gera o `.out` para o cRIO (VxWorks 6.3, PowerPC) |
-| `exemplo/teste_planta.c` | Programa de teste no PC, sem LabVIEW |
+| `src/planta_eolica.c` | O modelo da planta (C puro, sem estruturas na interface) |
+| `src/planta_eolica.h` | A interface das funções, com instruções de configuração no LabVIEW para cada uma |
+| `dados/parametros.txt` | Parâmetros físicos da turbina, lidos com o programa rodando |
+| `exemplo/teste_planta.c` | Programa de teste no PC, sem LabVIEW (etapa 1) |
+| `build/build_windows.bat`, `build/planta_eolica.def` | Geram a DLL de 32 bits (etapa 2) |
+| `tools/compilar_vxworks.py` | Gera o `.out` para o cRIO (etapa 3) |
 
-## Interface da planta
+Os VIs do LabVIEW (`PlantaEolica.vi`, `Dashboard.vi`) e o programa do M262 **não** estão neste
+repositório. As etapas 2 a 4 descrevem como montá-los a partir da interface da biblioteca.
 
-Todas as funções retornam `void` (exceto `carregar_parametros_arquivo`, que retorna `int`).
-A documentação completa de cada função está em `src/planta_eolica.h`.
+---
 
-| Função | Uso |
-|---|---|
-| `inicializar_planta()` | Chamar uma vez antes do laço principal |
-| `resetar_planta()` | Volta ao estado de parada |
-| `carregar_parametros_arquivo(caminho)` | Lê `parametros.txt`; se falhar, valem os valores compilados |
-| `obter_status_parametros_arquivo(...)`, `obter_parametros_ativos(...)` | Consulta dos parâmetros em uso |
-| `obter_textos(nome_estado, mensagem)` | Textos do estado atual |
-| `simular_planta(...)` | Avança a simulação em `dt` segundos: **14 entradas** (por valor) e **37 saídas** (por ponteiro) |
+## Etapa 1 — Testar o modelo no PC
 
-Entradas de `simular_planta`: cenário, início da sequência, reset, vento medido, direção do vento,
-posição da nacele, ângulo da pá, carga, freio, quatro falhas injetáveis (sensor de vento, sensor de rpm,
-freio, gerador) e `dt`. As saídas incluem estado, vento no rotor, erro de *yaw*, potências, rotação,
-torques, tensão, corrente, temperatura, alarmes e as posições reais de pá, nacele, carga e freio.
+**Você vai precisar de:** um compilador C. Qualquer `gcc` serve (Linux, macOS, WSL ou MinGW no Windows).
+No Windows, o jeito mais simples é instalar o [MSYS2](https://www.msys2.org/) e, no terminal *UCRT64*,
+rodar `pacman -S mingw-w64-ucrt-x86_64-gcc`.
 
-Cenários (`cenario`): 0 = parada; 1 a 12 = vento fraco, médio, forte, rajada acima do *cut-out*,
-falha de frenagem, sobrecarga, falha do sensor de vento, rampa, gerador avariado, temperatura
-ambiente elevada, pá travada e degraus de vento. O modo sequência (`iniciar_sequencia`) executa
-S1 até o último, 20 s em cada.
+1. Clone o repositório:
 
-### Regras para chamar a biblioteca no LabVIEW
+   ```bash
+   git clone https://github.com/FaGcB/planta-eolica-hil.git
+   cd planta-eolica-hil
+   ```
 
-Confirmadas por teste no LabVIEW 2014 (32 bits):
+2. Compile o programa de teste:
 
-1. Entradas com *Pass = Value* e saídas com *Pass = Pointer to Value*.
-2. A ordem dos parâmetros no *Call Library Function Node* deve ser idêntica à do `.h`.
-3. Execução em *Run in UI thread*.
-4. Não usar estruturas como parâmetros: causam falha.
-5. Chamar `simular_planta` com `dt` fixo de 0,05 s. O `dt` é uma entrada, não o tempo medido: se o laço atrasar, a simulação anda mais devagar que o tempo real.
+   ```bash
+   gcc -std=c99 -O2 -Wall -o teste_planta exemplo/teste_planta.c src/planta_eolica.c -lm
+   ```
 
-## Como compilar
+3. Rode um cenário (aqui, o cenário 2 por 60 s):
 
-### 1. Teste rápido no PC (Linux, macOS ou MinGW), sem LabVIEW
+   ```bash
+   ./teste_planta 2 60
+   ```
 
-```bash
-gcc -std=c99 -O2 -Wall -o teste_planta exemplo/teste_planta.c src/planta_eolica.c -lm
-./teste_planta 2 60        # cenário 2, 60 s; imprime CSV
-```
+**Como saber se deu certo:** sai um CSV com uma linha por segundo, começando por
+`t_s,estado,vento_rotor_ms,rpm,...`. A coluna `estado` vale `2` e o vento fica perto de 10,7 m/s
+(8 m/s medidos a 10 m, corrigidos para 80 m).
 
-Atenção: o teste não tem controlador. Com carga, freio e pá em zero, a rotação sobe
-sem limite. Serve só para conferir que a planta compila e responde.
+> O teste **não tem controlador**: carga, freio e pá ficam em zero, então a rotação sobe sem limite.
+> Isso é esperado. Serve só para conferir que a planta compila e responde.
 
-### 2. DLL para Windows (LabVIEW no PC)
+Para salvar e abrir numa planilha: `./teste_planta 2 60 > saida.csv`.
 
-Requer MinGW com `gcc` no PATH. Na raiz do repositório:
+---
 
-```bat
-build\build_windows.bat
-```
+## Etapa 2 — Rodar no LabVIEW do PC
 
-Equivale a:
+**Você vai precisar de:** LabVIEW **32 bits** (testado no 2014) e MinGW com `gcc` de 32 bits
+no `PATH`. A DLL tem que ser de 32 bits porque o LabVIEW é de 32 bits.
 
-```bat
-gcc -std=c99 -O2 -m32 -shared -static-libgcc -o planta_eolica.dll src\planta_eolica.c build\planta_eolica.def -lm
-```
-
-A DLL precisa ser de 32 bits para o LabVIEW de 32 bits.
-
-### 3. Arquivo `.out` para o CompactRIO (VxWorks 6.3, PowerPC)
-
-O `make.exe` do toolchain falha com erro de `fork()` em algumas máquinas Windows restritas.
-Por isso `tools/compilar_vxworks.py` executa os mesmos quatro passos à mão: compila o `.c`
-para `.o`, gera `ctdt.c` (tabela de construtores e destrutores), compila `ctdt.c` e faz o *link* final.
-
-**Requisitos**
-
-- Python 3 no Windows.
-- O toolchain GNU 3.4.4 do VxWorks 6.3 para o cRIO, distribuído pela National Instruments.
-  Ele **não** está neste repositório porque é software de terceiros com licença própria.
-  Extraia em uma pasta sem espaços, por exemplo `C:\gccdist`.
-
-**Passos**
-
-1. Abra `tools/compilar_vxworks.py` e ajuste `GCCPATH` para a pasta que contém `WindRiver\`
-   (por exemplo, `C:\gccdist`).
-2. Rode, a partir da pasta `src`:
+1. Na raiz do repositório, gere a DLL:
 
    ```bat
+   build\build_windows.bat
+   ```
+
+   Ele roda `gcc -std=c99 -O2 -m32 -shared -static-libgcc -o planta_eolica.dll src\planta_eolica.c build\planta_eolica.def -lm`
+   e lista as funções exportadas. **Deu certo se** aparecerem `inicializar_planta`, `simular_planta`,
+   `obter_textos` e as demais.
+
+2. No LabVIEW, monte o VI em três partes (uma *Flat Sequence* resolve):
+
+   | Momento | Chamada |
+   |---|---|
+   | Antes do laço | `inicializar_planta()` e, em seguida, `carregar_parametros_arquivo("...\dados\parametros.txt")` |
+   | Dentro do laço, a cada 50 ms | `simular_planta(...)` com `dt = 0.05`, e depois `obter_textos(...)` |
+   | Botão de recarregar (opcional) | `carregar_parametros_arquivo(...)` de novo |
+
+   A ordem importa: `inicializar_planta()` volta os parâmetros aos padrões, então chame-a **antes** de carregar o arquivo.
+
+3. Configure cada *Call Library Function Node* seguindo estas regras, confirmadas por teste:
+
+   1. Entradas com *Pass = Value*; saídas com *Pass = Pointer to Value*.
+   2. A ordem dos parâmetros deve ser **idêntica** à do `src/planta_eolica.h`. O `.h` traz,
+      para cada função, a lista numerada com tipo e modo de passagem.
+   3. *Run in UI thread* (nunca *Run in any thread*).
+   4. Nada de *clusters* ou estruturas como parâmetro: travam a DLL.
+   5. `dt` fixo de 0,05 s. O `dt` é uma entrada, não o tempo medido: se o laço atrasar,
+      a simulação anda mais devagar que o tempo real.
+
+**Como saber se deu certo:** com `cenario = 1` e `iniciar_sequencia = 0`, o texto do estado
+(saída de `obter_textos`) mostra `S1 - vento fraco` e `out_vento_rotor_ms` fica perto de 4 m/s.
+
+---
+
+## Etapa 3 — Rodar no CompactRIO
+
+**Você vai precisar de:** um cRIO-9024 (VxWorks 6.3, PowerPC), Python 3 no Windows e o
+toolchain GNU 3.4.4 do VxWorks 6.3 para cRIO, distribuído pela National Instruments.
+O toolchain **não** está neste repositório porque é software de terceiros com licença própria.
+
+1. Extraia o toolchain numa pasta **sem espaços**, por exemplo `C:\gccdist`
+   (ela deve conter a pasta `WindRiver\`).
+2. Abra `tools/compilar_vxworks.py` e ajuste `GCCPATH` para essa pasta.
+3. A partir da pasta `src`, compile:
+
+   ```bat
+   cd src
    python ..\tools\compilar_vxworks.py planta_eolica.c
    ```
 
-3. O resultado fica em `src\PPC603gnu\planta_eolica.out`. Para apagar os arquivos intermediários:
+   **Deu certo se** aparecer `src\PPC603gnu\planta_eolica.out`. Para apagar os intermediários:
    `python ..\tools\compilar_vxworks.py planta_eolica.c --clean`.
-4. Envie o `.out` por FTP em **modo binário** para `/ni-rt/system/` no cRIO.
-5. No `PlantaEolica.vi`, aponte o *Call Library Function Node* para o `.out`.
 
-Flags usadas (VxWorks 6.3): `-Os -fstrength-reduce -fno-builtin -fno-strict-aliasing -mlongcall`,
-`-mcpu=603 -mstrict-align -mno-implicit-fp`, `-DCPU=PPC603 -DTOOL_FAMILY=gnu -DTOOL=gnu -D_WRS_KERNEL`.
+4. Envie o `.out` e o `parametros.txt` por FTP para `/ni-rt/system/` no cRIO.
+   Use **modo binário** para o `.out`: em modo texto o arquivo chega corrompido.
+5. No VI que roda no cRIO (`PlantaEolica.vi`), aponte o *Call Library Function Node* para o `.out`
+   e o caminho do `carregar_parametros_arquivo` para o `parametros.txt` no cRIO. As regras da etapa 2 continuam valendo.
+
+Por que um script em Python e não o `make`: o `make.exe` do toolchain falha com erro de `fork()`
+em algumas máquinas Windows. O script executa os mesmos quatro passos à mão
+(compila o `.c`, gera `ctdt.c`, compila `ctdt.c` e faz o *link*) com as flags do VxWorks 6.3:
+`-Os -fstrength-reduce -fno-builtin -fno-strict-aliasing -mlongcall -mcpu=603 -mstrict-align -mno-implicit-fp`.
+
+---
+
+## Etapa 4 — Fechar a malha com o CLP
+
+A planta só simula; quem controla é o Modicon M262. No cRIO, o VI faz a ponte entre a biblioteca e as E/S:
+
+| Sentido | Sinal | Na biblioteca |
+|---|---|---|
+| CLP → cRIO | Ângulo da pá, posição da nacele, carga, freio | Entradas `angulo_pa_graus`, `posicao_nacele_graus`, `carga_pu`, `freio_pu` de `simular_planta` |
+| cRIO → CLP | Vento medido, direção do vento, rotação, potência, temperatura e alarmes | Saídas `out_vento_rotor_ms`, `out_direcao_vento_graus`, `out_rpm`, `out_potencia_eletrica_w`, `out_temperatura_c`, `out_alarme_*` |
+
+Os sinais analógicos usam ±10 V e os digitais, 24 V. Defina a escala de cada um (por exemplo,
+0 a 10 V = 0 a 90° de pá) igual no VI do cRIO e no programa do CLP.
+
+O controlador precisa fazer, no mínimo:
+- **Partida e parada:** a planta não faz *cut-in* nem *cut-out* sozinha. Acima do *cut-out* ela só acende o alarme.
+- **Limitar a potência** com a pá e a carga acima do vento nominal.
+- **Alinhar a nacele** com a direção do vento (*yaw*).
+- **Filtrar a leitura do vento:** ela traz picos de sensor de propósito.
+
+---
 
 ## Parâmetros
 
-`dados/parametros.txt` define diâmetro do rotor, densidade do ar, $C_p$, eficiência do gerador,
-inércia, atrito, limites de rotação, corrente, temperatura e $\lambda$, velocidades de *cut-in*, nominal e de
-*cut-out*, alturas de medição (10 m) e do rotor (80 m) e rugosidade ($n = 0{,}14$). O arquivo é lido por
-`carregar_parametros_arquivo`; se a leitura falhar, valem os padrões compilados e
-`obter_status_parametros_arquivo` informa o resultado.
+`dados/parametros.txt` usa uma linha `chave=valor` por parâmetro. Linhas vazias e linhas começando
+com `#` são ignoradas, e chave ausente fica com o valor padrão. Se o arquivo não for lido, valem os
+padrões compilados; `obter_status_parametros_arquivo` diz o que aconteceu.
 
-## Resumo do modelo e limitações
+| Chave | Padrão | Unidade | O que é |
+|---|---|---|---|
+| `diametro_rotor_m` | 77 | m | Diâmetro do rotor |
+| `densidade_ar` | 1,2256 | kg/m³ | Densidade do ar |
+| `cp` | 0,4 | – | Coeficiente de potência (limitado ao de Betz, 0,593) |
+| `eficiencia_gerador` | 0,92 | – | Eficiência do gerador |
+| `inercia` | 500 | kg·m² | Inércia vista no eixo do gerador |
+| `atrito` | 2 | N·m·s/rad | Atrito viscoso |
+| `limite_rpm` | 1800 | rpm | Alarme de sobrevelocidade (gerador) |
+| `limite_temperatura` | 80 | °C | Alarme de temperatura |
+| `limite_corrente` | 3000 | A | Alarme de sobrecorrente |
+| `limite_lambda` | 10 | – | Alarme de velocidade de ponta |
+| `cut_in_ms` | 3 | m/s | Abaixo disso: alarme de vento baixo (vento no rotor) |
+| `velocidade_nominal_ms` | 12 | m/s | Informativo; não entra nos cálculos |
+| `cut_out_ms` | 25 | m/s | Acima disso: alarme de *cut-out* (vento no rotor) |
+| `potencia_nominal_w` | 1 500 000 | W | Potência nominal |
+| `temperatura_ambiente` | 25 | °C | Temperatura ambiente |
+| `altura_medicao_m` | 10 | m | Altura do anemômetro |
+| `altura_rotor_m` | 80 | m | Altura do cubo |
+| `rugosidade_n` | 0,14 | – | Expoente da lei de potência do vento |
+| `semente` | 0 | – | Semente do ruído: `0` muda a cada execução; qualquer valor `> 0` repete a mesma sequência |
 
-- Vento no rotor pela lei de potência, com turbulência de Ornstein-Uhlenbeck e picos esporádicos de sensor.
-- Potência mecânica com $C_p$ **constante** e fatores de pá e de *yaw*; dinâmica do rotor por Euler explícito (`dt` = 50 ms).
-- Tensão proporcional à rotação (0,46 V/rpm, hipótese de projeto) e corrente como equivalente monofásico.
-- Pá (4°/s), nacele (1,5°/s) e filtros de saída com taxas limitadas.
+**Ensaios repetíveis:** com `semente=42` (ou outro valor positivo), a turbulência e os picos de sensor
+são os mesmos a cada execução e a cada *reset*. Use isso para comparar dois controladores nas mesmas condições.
 
-Limitações conhecidas, discutidas no TCC: o $C_p$ constante superestima a potência em vento
-alto e gera picos de rotação irreais em algumas condições iniciais (por exemplo, cenário 4 partindo
-com as pás em 0°); o tempo de execução e o *jitter* do laço no cRIO ainda não foram medidos
-quantitativamente.
+---
+
+## Cenários
+
+`cenario` escolhe o ambiente; `iniciar_sequencia = 1` percorre S1 a S12, 20 s em cada.
+Os ventos abaixo são medidos a 10 m; no rotor (80 m) ficam cerca de 34% maiores.
+
+| Nº | Cenário | O que acontece |
+|---|---|---|
+| 0 | Parada | Sem vento |
+| 1 | Vento fraco | 3 m/s, direção 180° |
+| 2 | Vento médio | 8 m/s; a direção fica 120 s em 180°, gira até 0°/360°, fica 120 s e volta |
+| 3 | Vento forte | 15 m/s; a direção salta para 225° aos 10 s |
+| 4 | Rajada perigosa | 25 m/s, acima do *cut-out*; a direção gira 90° em 20 s |
+| 5 | Falha no freio | 18 m/s; o freio responde só 15% |
+| 6 | Sobrecarga elétrica | 10 m/s; a rede impõe carga de 130% |
+| 7 | Falha do sensor de vento | 10 m/s; a leitura de vento vai a zero, mas a turbina continua recebendo vento |
+| 8 | Rampa de vento | 2 → 12 m/s a 0,5 m/s²; direção deriva de 150° para 210° |
+| 9 | Gerador falho | 14 m/s; potência elétrica cai a 10% |
+| 10 | Temperatura ambiente alta | 10 m/s; ambiente a 45 °C |
+| 11 | Pá travada | 16 m/s; a pá trava no ângulo em que estava |
+| 12 | Vento em degraus | 3, 8, 15 e 22 m/s, 5 s cada, com a direção mudando junto |
+
+---
+
+## Como o modelo funciona
+
+A cada chamada, `simular_planta` avança `dt` segundos:
+
+1. **Vento real e vento medido.** O vento do cenário recebe turbulência (processo de Ornstein-Uhlenbeck,
+   rajadas de ~3 s) e é corrigido para a altura do rotor pela lei de potência. Esse é o **vento real**,
+   que move a turbina. O **vento medido**, que o controlador lê em `out_vento_rotor_ms`, é o vento real
+   mais picos raros de sensor, ou zero se o sensor falhou. Picos e falhas de sensor não mudam a física.
+2. **Potência:** $P = \tfrac12 \rho A v^3 \cdot C_p \cdot \cos(\text{pá}) \cdot \cos^2(\text{erro de yaw})$.
+3. **Rotor:** $J\,\dot\omega = T_\text{aero} - T_\text{carga} - T_\text{freio} - T_\text{atrito}$, integrado por Euler.
+   Na partida, o torque aerodinâmico é limitado por $C_{q,\max} = 0{,}12$.
+4. **Elétrica:** tensão proporcional à rotação (0,46 V/rpm, 690 V a 1500 rpm) e corrente como equivalente monofásico.
+5. **Térmica:** aquecimento por $I^2$ e pela carga, resfriamento proporcional à diferença para o ambiente.
+6. **Atuadores com velocidade máxima:** pá 4°/s, nacele 1,5°/s, carga 0,5 pu/s e freio 1 pu/s.
+   Os comandos do CLP nunca chegam de uma vez.
+
+As saídas de exibição passam por um filtro de 0,5 s; a física interna usa os valores instantâneos.
+
+### Limitações conhecidas
+
+Discutidas no TCC:
+- O $C_p$ **constante** superestima a potência em vento alto. Com vento forte, o controlador precisa de 60° a 80° de pá
+  para segurar 1,5 MW, e há picos de rotação irreais em algumas condições iniciais
+  (por exemplo, cenário 4 partindo com as pás em 0°).
+- O tempo de execução e o *jitter* do laço no cRIO ainda não foram medidos quantitativamente.
+
+---
+
+## Problemas comuns
+
+| Sintoma | Causa provável |
+|---|---|
+| LabVIEW fecha ao chamar a DLL | Parâmetro fora da ordem do `.h`, saída com *Pass = Value*, *cluster* como parâmetro ou *Run in any thread* |
+| Erro ao carregar a biblioteca no LabVIEW | DLL de 64 bits num LabVIEW de 32 bits; gere de novo com `-m32` |
+| `make.exe` falha com erro de `fork()` | Use `tools/compilar_vxworks.py` |
+| O `.out` não carrega no cRIO | Arquivo enviado por FTP em modo texto; reenvie em modo binário |
+| Parâmetros do arquivo não valem | `inicializar_planta()` foi chamada depois de `carregar_parametros_arquivo()`; inverta a ordem |
+| A simulação anda mais devagar que o relógio | O laço está atrasando; o `dt` é fixo e não acompanha o tempo real |
+| Rotação sobe sem parar no teste do PC | Esperado: o `teste_planta` não tem controlador |
+
+---
 
 ## Como citar
 
@@ -150,7 +284,7 @@ quantitativamente.
   author       = {Corrá, Fernando Augusto Gomes},
   title        = {Planta eólica didática para teste de controladores ({HIL}): código-fonte e instruções de compilação},
   year         = {2026},
-  howpublished = {\url{https://github.com/USUARIO/REPOSITORIO}},
+  howpublished = {\url{https://github.com/FaGcB/planta-eolica-hil}},
   note         = {Acesso em: DATA}
 }
 ```

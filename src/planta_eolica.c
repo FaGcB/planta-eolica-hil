@@ -146,6 +146,9 @@ static double ruido_direcao_vento = 0.0; /* estado do ruido de turbulencia da
                                              DIRECAO do vento (Ornstein-Uhlenbeck,
                                              igual ao ruido de velocidade) */
 
+static double ruido_vento     = 0.0;  /* estado da turbulencia de velocidade (O-U) */
+static int    ruido_semeado   = 0;    /* 0 = semear o gerador aleatorio na proxima chamada */
+
 /* Textos internos — lidos por obter_textos() */
 static char g_nome[64]  = "Parada - sem cenario";
 static char g_msg[256]  = "Sistema nao inicializado.";
@@ -352,6 +355,8 @@ typedef struct {
     double altura_rotor_m;
     double rugosidade_n;
     double dt;
+    double semente;   /* semente do ruido: 0 = muda a cada execucao (relogio);
+                         > 0 = sequencia fixa, ensaio repetivel */
 } ParametrosFixos;
 
 static ParametrosFixos param_arquivo;
@@ -384,6 +389,7 @@ static void aplicar_defaults(ParametrosFixos* p) {
     p->altura_rotor_m        = 80.0;
     p->rugosidade_n          = 0.14;
     p->dt                    = 0.05;
+    p->semente               = 0.0;
 }
 
 DLL_EXPORT void inicializar_planta(void) {
@@ -395,6 +401,8 @@ DLL_EXPORT void inicializar_planta(void) {
     cenario_anterior  = -1;
     seq_ativa         = 0;
     ruido_direcao_vento = 0.0;
+    ruido_vento         = 0.0;
+    ruido_semeado       = 0;   /* com semente fixa, cada reset repete a mesma sequencia */
     media_pvento = 0.0; media_pmec = 0.0; media_pele = 0.0;
     media_rpm_disp = 0.0; media_omega = 0.0;
     media_taero = 0.0; media_tcarga = 0.0; media_tfreio = 0.0;
@@ -420,6 +428,8 @@ DLL_EXPORT void resetar_planta(void) {
     cenario_anterior  = -1;
     seq_ativa         = 0;
     ruido_direcao_vento = 0.0;
+    ruido_vento         = 0.0;
+    ruido_semeado       = 0;   /* com semente fixa, cada reset repete a mesma sequencia */
     media_pvento = 0.0; media_pmec = 0.0; media_pele = 0.0;
     media_rpm_disp = 0.0; media_omega = 0.0;
     media_taero = 0.0; media_tcarga = 0.0; media_tfreio = 0.0;
@@ -502,6 +512,7 @@ static int aplicar_chave(ParametrosFixos* p, const char* chave, double valor) {
     else if (strcmp(chave, "altura_rotor_m")         == 0) p->altura_rotor_m         = valor;
     else if (strcmp(chave, "rugosidade_n")           == 0) p->rugosidade_n           = valor;
     else if (strcmp(chave, "dt")                     == 0) p->dt                     = valor;
+    else if (strcmp(chave, "semente")                == 0) p->semente                = valor;
     else return 0;
     return 1;
 }
@@ -591,6 +602,7 @@ DLL_EXPORT int carregar_parametros_arquivo(const char* caminho_arquivo) {
 
     fclose(f);
     parametros_de_arquivo_carregados = 1;
+    ruido_semeado = 0;   /* aplica a semente lida (se houver) no proximo ciclo */
     snprintf(ultimo_status_arquivo, sizeof(ultimo_status_arquivo),
              "OK: %d parametro(s) aplicados, %d linha(s) ignorada(s). Arquivo: %s",
              linhas_aplicadas, linhas_ignoradas, caminho_arquivo);
@@ -711,8 +723,6 @@ DLL_EXPORT void obter_parametros_ativos(
    suaves e correlacionadas no tempo — parecidas com rajadas reais,
    que duram alguns segundos, nao alguns milissegundos.
    =========================================================== */
-static double ruido_vento = 0.0;
-static int    ruido_semeado = 0;
 
 /* Aplica turbulencia sobre o vento base do cenario/operador.
    intensidade = fracao do vento medio usada como amplitude do
@@ -721,16 +731,23 @@ static int    ruido_semeado = 0;
    quao rapido o ruido muda; valores maiores (3-5s) dao rajadas
    mais lentas e suaves, valores menores (0.5-1s) dao rajadas
    mais curtas e nervosas. */
+/* Semeia o gerador aleatorio uma vez. Com "semente" > 0 no arquivo de
+   parametros a sequencia de ruido e sempre a mesma (ensaios repetiveis,
+   comparacao justa entre controladores); com 0 usa o relogio. */
+static void semear_ruido(void) {
+    if (ruido_semeado) return;
+    if (param_arquivo.semente > 0.0) srand((unsigned int)param_arquivo.semente);
+    else                             srand((unsigned int)time(NULL));
+    ruido_semeado = 1;
+}
+
 static double aplicar_ruido_vento(double vento_base, double dt,
                                     double intensidade, double tau) {
     double amplitude, incremento_aleatorio;
 
     if (vento_base <= 0.0 || dt <= 0.0) return vento_base;
 
-    if (!ruido_semeado) {
-        srand((unsigned int)time(NULL));
-        ruido_semeado = 1;
-    }
+    semear_ruido();
 
     if (tau <= 0.0) tau = 3.0;
     amplitude = vento_base * intensidade;
@@ -782,10 +799,7 @@ static double aplicar_ruido_sensor(double vento_base, double probabilidade,
     double sorteio, direcao, magnitude, resultado;
 
     if (vento_base <= 0.0) return vento_base;
-    if (!ruido_semeado) {
-        srand((unsigned int)time(NULL));
-        ruido_semeado = 1;
-    }
+    semear_ruido();
 
     sorteio = (double)rand() / (double)RAND_MAX;
     if (sorteio >= probabilidade) return vento_base;  /* sem pico neste ciclo */
@@ -813,10 +827,7 @@ static double aplicar_ruido_direcao(double direcao_base, double dt,
     double incremento_aleatorio;
 
     if (dt <= 0.0) return direcao_base;
-    if (!ruido_semeado) {
-        srand((unsigned int)time(NULL));
-        ruido_semeado = 1;
-    }
+    semear_ruido();
     if (tau <= 0.0) tau = 4.0;
 
     incremento_aleatorio = ((double)rand() / (double)RAND_MAX) * 2.0 - 1.0;
@@ -939,7 +950,7 @@ DLL_EXPORT void simular_planta(
 {
     /* Variaveis locais — declaradas no inicio (padrao C99) */
     int    idx;
-    double vento, vr, ar, pv, fp, pm;
+    double vento, vento_sensor, vr, vr_medido, ar, pv, fp, pm;
     double pa_cmd, passo_pa, tmax, kcar;
     double direcao_medida, erro_yaw, fp_yaw;
     double omega, oref, ta, tc, tf, tat, on;
@@ -1133,18 +1144,28 @@ DLL_EXPORT void simular_planta(
     (void)nom;
 
     /* ── PASSO 7: Processamento do vento ─────────────────────────────────
-       Falha de sensor: forca vento=0 e ativa alarme.
-       Corrige o vento para a altura do rotor usando lei de potencia.
+       Dois sinais distintos:
+         vento REAL   = vento do cenario + turbulencia (fisica). E o que
+                        empurra o rotor: potencia, torque, lambda e os
+                        alarmes da planta usam este.
+         vento MEDIDO = vento real + picos de sensor, ou zero se o sensor
+                        falhou. E so o que o controlador LE (saida
+                        out_vento_rotor_ms); nao entra na fisica.
+       Assim, na falha do sensor (S7) a turbina continua recebendo vento
+       e o controlador e que fica "cego"; e os picos de sensor sujam a
+       leitura sem gerar potencia espuria.
+       Os dois sao corrigidos para a altura do rotor (lei de potencia).
     ─────────────────────────────────────────────────────────────────── */
-    vento = vento_medido_ms;
-    vento = aplicar_ruido_vento(vento, dt, 0.10, 3.0);   /* turbulencia fisica: rajadas suaves de ~3s */
-    vento = aplicar_ruido_sensor(vento, 0.02, 0.5);       /* ruido de sensor: picos raros (~2%/ciclo), ate 50% de amplitude */
+    vento = aplicar_ruido_vento(vento_medido_ms, dt, 0.10, 3.0);  /* turbulencia fisica: rajadas suaves de ~3s */
+    vento_sensor = aplicar_ruido_sensor(vento, 0.02, 0.5);        /* ruido de sensor: picos raros (~2%/ciclo), ate 50% */
     if(falha_sensor_vento) {
-        vento = 0.0;
+        vento_sensor = 0.0;
         if(out_alarme_sensor) *out_alarme_sensor = 1;
     }
     vr = clamp(vento_altura(vento, altura_medicao_m, altura_rotor_m, rugosidade_n),
                0.0, 60.0);
+    vr_medido = clamp(vento_altura(vento_sensor, altura_medicao_m, altura_rotor_m, rugosidade_n),
+                      0.0, 60.0);
     if(out_vento_rampa_interno_ms) *out_vento_rampa_interno_ms = vento_rampa;
 
     /* ── PASSO 7b: Processamento da direcao do vento e erro de yaw ────────
@@ -1323,12 +1344,13 @@ DLL_EXPORT void simular_planta(
        A maioria dos valores passa pelo filtro de exibicao (suavizar),
        que amacia a leitura no painel sem alterar a fisica interna.
        EXCECAO PROPOSITAL: out_vento_rotor_ms fica SEM filtro -- e o
-       sinal que deve mostrar a turbulencia e os picos de sensor crus,
-       para fins didaticos (ver TAU_DISPLAY, acima). out_area_rotor_m2
+       vento MEDIDO (leitura do sensor na altura do rotor), que deve
+       mostrar a turbulencia e os picos de sensor crus, e zero na falha
+       do sensor, para fins didaticos (ver TAU_DISPLAY, acima). out_area_rotor_m2
        tambem fica sem filtro por ser uma constante geometrica, nunca
        varia ciclo a ciclo.
     ─────────────────────────────────────────────────────────────────── */
-    if(out_vento_rotor_ms)         *out_vento_rotor_ms         = vr;   /* SEM filtro (proposital) */
+    if(out_vento_rotor_ms)         *out_vento_rotor_ms         = vr_medido;   /* vento MEDIDO, SEM filtro (proposital) */
     if(out_area_rotor_m2)          *out_area_rotor_m2          = ar;   /* constante, sem filtro */
     if(out_potencia_vento_w)       *out_potencia_vento_w       = suavizar(&media_pvento, pv, dt);
     if(out_potencia_mecanica_w)    *out_potencia_mecanica_w    = suavizar(&media_pmec, pm, dt);
