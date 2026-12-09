@@ -16,4 +16,5 @@ temperatura_ambiente=25.0
 altura_medicao_m=10.0
 altura_rotor_m=80.0
 rugosidade_n=0.14
+modelo_cp=1
 semente=0
