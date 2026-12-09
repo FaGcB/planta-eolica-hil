@@ -189,7 +189,7 @@ padrões compilados; `obter_status_parametros_arquivo` diz o que aconteceu.
 |---|---|---|---|
 | `diametro_rotor_m` | 77 | m | Diâmetro do rotor |
 | `densidade_ar` | 1,2256 | kg/m³ | Densidade do ar |
-| `cp` | 0,4 | – | Coeficiente de potência (limitado ao de Betz, 0,593) |
+| `cp` | 0,4 | – | Modelo 1: $C_p$ **máximo** da curva (a curva é escalada para ter este pico). Modelo 0: $C_p$ constante. Limitado ao de Betz, 0,593 |
 | `eficiencia_gerador` | 0,92 | – | Eficiência do gerador |
 | `inercia` | 500 | kg·m² | Inércia vista no eixo do gerador |
 | `atrito` | 2 | N·m·s/rad | Atrito viscoso |
@@ -205,6 +205,7 @@ padrões compilados; `obter_status_parametros_arquivo` diz o que aconteceu.
 | `altura_medicao_m` | 10 | m | Altura do anemômetro |
 | `altura_rotor_m` | 80 | m | Altura do cubo |
 | `rugosidade_n` | 0,14 | – | Expoente da lei de potência do vento |
+| `modelo_cp` | 1 | – | `1` = $C_p(\lambda, \beta)$ de Heier (recomendado); `0` = $C_p$ constante, o modelo usado no TCC |
 | `semente` | 0 | – | Semente do ruído: `0` muda a cada execução; qualquer valor `> 0` repete a mesma sequência |
 
 **Ensaios repetíveis:** com `semente=42` (ou outro valor positivo), a turbulência e os picos de sensor
@@ -243,9 +244,18 @@ A cada chamada, `simular_planta` avança `dt` segundos:
    rajadas de ~3 s) e é corrigido para a altura do rotor pela lei de potência. Esse é o **vento real**,
    que move a turbina. O **vento medido**, que o controlador lê em `out_vento_rotor_ms`, é o vento real
    mais picos raros de sensor, ou zero se o sensor falhou. Picos e falhas de sensor não mudam a física.
-2. **Potência:** $P = \tfrac12 \rho A v^3 \cdot C_p \cdot \cos(\text{pá}) \cdot \cos^2(\text{erro de yaw})$.
+2. **Potência**, com $C_p$ dependente de $\lambda$ e do ângulo da pá $\beta$ (`modelo_cp=1`, aproximação de Heier):
+
+   $$P = \tfrac12 \rho A v^3 \, C_p(\lambda, \beta) \cos^2(\text{erro de yaw})$$
+
+   $$C_p = 0{,}5176\left(\tfrac{116}{\lambda_i} - 0{,}4\beta - 5\right)e^{-21/\lambda_i} + 0{,}0068\,\lambda \qquad \tfrac{1}{\lambda_i} = \tfrac{1}{\lambda + 0{,}08\beta} - \tfrac{0{,}035}{\beta^3 + 1}$$
+
+   A curva é escalada para que o pico seja o `cp` do arquivo (0,4 por padrão), e fica limitada entre zero e o limite de Betz.
+   A potência cai sozinha quando $\lambda$ se afasta do ótimo, e o efeito da pá vem de dentro da curva.
+   Com `modelo_cp=0` volta o modelo do TCC: $C_p$ constante vezes $\cos(\beta)$.
 3. **Rotor:** $J\,\dot\omega = T_\text{aero} - T_\text{carga} - T_\text{freio} - T_\text{atrito}$, integrado por Euler.
-   Na partida, o torque aerodinâmico é limitado por $C_{q,\max} = 0{,}12$.
+   No modelo 1, $T_\text{aero}$ vem do coeficiente de torque $C_q = C_p/\lambda$, que não diverge com o rotor parado;
+   nos dois modelos ele é limitado por $C_{q,\max} = 0{,}12$.
 4. **Elétrica:** tensão proporcional à rotação (0,46 V/rpm, 690 V a 1500 rpm) e corrente como equivalente monofásico.
 5. **Térmica:** aquecimento por $I^2$ e pela carga, resfriamento proporcional à diferença para o ambiente.
 6. **Atuadores com velocidade máxima:** pá 4°/s, nacele 1,5°/s, carga 0,5 pu/s e freio 1 pu/s.
@@ -255,10 +265,14 @@ As saídas de exibição passam por um filtro de 0,5 s; a física interna usa os
 
 ### Limitações conhecidas
 
-Discutidas no TCC:
-- O $C_p$ **constante** superestima a potência em vento alto. Com vento forte, o controlador precisa de 60° a 80° de pá
-  para segurar 1,5 MW, e há picos de rotação irreais em algumas condições iniciais
-  (por exemplo, cenário 4 partindo com as pás em 0°).
+- **Com `modelo_cp=0` (o modelo do TCC)**, o $C_p$ constante superestima a potência em vento alto: o controlador
+  precisa de 60° a 80° de pá para segurar 1,5 MW. Com o rotor parado, o torque de partida chega a 20 vezes o
+  nominal do gerador, e o rotor vai ao teto da simulação (5400 rpm) em poucos segundos, por exemplo no cenário 4
+  partindo com as pás em 0°. O `modelo_cp=1` resolve os dois: a pá fica entre 18° e 34° em vento forte, a partida
+  é suave e, com controlador, o pico no cenário 4 cai para cerca de 1000 rpm.
+- **Sem controlador, a turbina ainda dispara** em vento forte, também no modelo 1. Isso é físico: um rotor sem carga
+  e com a pá em 0° acelera até a velocidade de disparo. Ao bater no teto da simulação (3 × `limite_rpm`), a mensagem
+  de status passa a ser "DISPARO".
 - O tempo de execução e o *jitter* do laço no cRIO ainda não foram medidos quantitativamente.
 
 ---
@@ -274,6 +288,8 @@ Discutidas no TCC:
 | Parâmetros do arquivo não valem | `inicializar_planta()` foi chamada depois de `carregar_parametros_arquivo()`; inverta a ordem |
 | A simulação anda mais devagar que o relógio | O laço está atrasando; o `dt` é fixo e não acompanha o tempo real |
 | Rotação sobe sem parar no teste do PC | Esperado: o `teste_planta` não tem controlador |
+| Mensagem "DISPARO" e rotação em 3 × `limite_rpm` | O rotor chegou ao teto da simulação: o controlador não freou nem embandeirou a pá a tempo |
+| Resultados diferentes dos do TCC | O TCC usou `modelo_cp=0`; ponha essa linha no `parametros.txt` para reproduzi-los |
 
 ---
 

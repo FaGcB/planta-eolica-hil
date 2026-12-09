@@ -37,6 +37,16 @@
    poucos decimos de segundo e nenhum controlador conseguia partir. */
 #define CQ_MAX 0.12
 
+/* Cp maximo da curva de Heier (beta = 0, lambda ~ 8,1). Usado para
+   escalar a curva: no modelo 1 o parametro "cp" do arquivo passa a ser
+   o Cp MAXIMO da turbina, e a curva inteira e multiplicada por
+   cp / CP_MAX_HEIER. Com cp = 0,4 o pico da curva fica em 0,4. */
+#define CP_MAX_HEIER 0.48
+
+/* lambda minimo usado no calculo de Cp e Cq: evita 0/0 com o rotor
+   parado. Com lambda -> 0 o torque e limitado por CQ_MAX. */
+#define LAMBDA_MIN 0.05
+
 /* Velocidade de giro da direcao do vento no cenario S2 (graus por segundo).
    Mantenha abaixo da taxa da nacele (TAXA_NACELE_GRAUS_S) para o controlador
    conseguir acompanhar. */
@@ -205,6 +215,32 @@ static double vento_altura(double vo, double ho, double h, double n) {
     return vo * pow(h / ho, n);
 }
 
+/*
+  Coeficiente de potencia Cp(lambda, beta) -- aproximacao de Heier
+  (a mesma do bloco "Wind Turbine" do Simulink):
+    1/lambda_i = 1/(lambda + 0,08*beta) - 0,035/(beta^3 + 1)
+    Cp = 0,5176*(116/lambda_i - 0,4*beta - 5)*exp(-21/lambda_i) + 0,0068*lambda
+  lambda = velocidade de ponta / vento (lado do ROTOR); beta em graus.
+  Maximo ~0,48 em lambda ~8,1 com beta = 0.
+  Cuidados:
+    - longe do otimo a formula da valores negativos: limitado em 0;
+    - com lambda grande e beta pequeno 1/lambda_i fica <= 0 e a
+      exponencial explode: nessa regiao o rotor ja esta alem da
+      velocidade de disparo, Cp = 0;
+    - limitado ao limite de Betz (0,593).
+*/
+static double cp_heier(double lam, double beta) {
+    double x, inv_li, li, c;
+    if (beta < 0.0) beta = 0.0;
+    x = lam + 0.08 * beta;
+    if (x < 1e-3) return 0.0;
+    inv_li = 1.0 / x - 0.035 / (beta * beta * beta + 1.0);
+    if (inv_li <= 0.0) return 0.0;
+    li = 1.0 / inv_li;
+    c = 0.5176 * (116.0 / li - 0.4 * beta - 5.0) * exp(-21.0 / li) + 0.0068 * lam;
+    return clamp(c, 0.0, 0.593);
+}
+
 /* Area varrida pelo rotor: A = pi * (D/2)^2 */
 static double calc_area(double d) {
     return M_PI * (d / 2.0) * (d / 2.0);
@@ -355,6 +391,7 @@ typedef struct {
     double altura_rotor_m;
     double rugosidade_n;
     double dt;
+    double modelo_cp; /* 0 = Cp constante (modelo do TCC); 1 = Cp(lambda, beta) de Heier */
     double semente;   /* semente do ruido: 0 = muda a cada execucao (relogio);
                          > 0 = sequencia fixa, ensaio repetivel */
 } ParametrosFixos;
@@ -389,6 +426,7 @@ static void aplicar_defaults(ParametrosFixos* p) {
     p->altura_rotor_m        = 80.0;
     p->rugosidade_n          = 0.14;
     p->dt                    = 0.05;
+    p->modelo_cp             = 1.0;
     p->semente               = 0.0;
 }
 
@@ -512,6 +550,7 @@ static int aplicar_chave(ParametrosFixos* p, const char* chave, double valor) {
     else if (strcmp(chave, "altura_rotor_m")         == 0) p->altura_rotor_m         = valor;
     else if (strcmp(chave, "rugosidade_n")           == 0) p->rugosidade_n           = valor;
     else if (strcmp(chave, "dt")                     == 0) p->dt                     = valor;
+    else if (strcmp(chave, "modelo_cp")              == 0) p->modelo_cp              = valor;
     else if (strcmp(chave, "semente")                == 0) p->semente                = valor;
     else return 0;
     return 1;
@@ -956,6 +995,8 @@ DLL_EXPORT void simular_planta(
     double omega, oref, ta, tc, tf, tat, on;
     double omega_rotor, raio, vp, lam, pel, ten, cor;
     double aq, re;
+    double raio_r, lam_c, cp_atual, cq;
+    int    usar_heier, no_teto = 0;
     double rho, cp_, ef, car, fre, atr, in_;
     double tamb, lrpm, ltmp, lcor, llam, ci, nom, co, pn;
 
@@ -1206,9 +1247,13 @@ DLL_EXPORT void simular_planta(
 
     /* ── PASSO 8: Calculo de potencia ────────────────────────────────────
        P_vento    = 0.5 * rho * A * v^3
-       fator_pitch = cos(angulo) — reduz captura quando pa esta angulada
-       fator_yaw   = cos^2(erro) — reduz captura quando desalinhado do vento
-       P_mecanica = P_vento * Cp * fpit * fyaw   (sem cut-in/cut-out no modelo)
+       fator_yaw  = cos^2(erro) — reduz captura quando desalinhado do vento
+       Dois modelos de Cp (chave modelo_cp do arquivo):
+         0 (TCC):  P_mec = P_vento * cp * cos(pa) * fyaw    (Cp constante)
+         1 (Heier): P_mec = P_vento * Cp(lambda, pa) * fyaw
+       No modelo 1 a potencia cai sozinha quando o rotor dispara (lambda
+       alto) ou quando o vento sobe com a rotacao fixa (lambda baixo), e
+       o efeito da pa vem de dentro da curva -- nao ha cos(pa).
     ─────────────────────────────────────────────────────────────────── */
     ar = calc_area(diametro_rotor_m);
     pv = calc_p_vento(rho, ar, vr);
@@ -1224,8 +1269,22 @@ DLL_EXPORT void simular_planta(
     if(out_angulo_pa_real_graus) *out_angulo_pa_real_graus = pa_atual;
     if(out_carga_real_pu)        *out_carga_real_pu        = carga_atual;
     if(out_freio_real_pu)        *out_freio_real_pu        = freio_atual;
-    fp = clamp(cos(pa_atual * M_PI / 180.0), 0.0, 1.0);
-    pm = pv * cp_ * fp * fp_yaw;   /* sem curva de potencia: quem limita e o controlador (pitch/carga/freio) */
+    usar_heier = (param_arquivo.modelo_cp >= 0.5);
+    raio_r     = diametro_rotor_m / 2.0;
+    if(usar_heier) {
+        /* lambda ATUAL, com a rotacao do inicio do passo e o vento REAL */
+        lam_c = (vr > 0.1)
+              ? (rpm_atual * 2.0 * M_PI / 60.0 / RELACAO_TRANSMISSAO) * raio_r / vr
+              : 0.0;
+        if(lam_c < LAMBDA_MIN) lam_c = LAMBDA_MIN;
+        cp_atual = cp_heier(lam_c, pa_atual) * (cp_ / CP_MAX_HEIER);
+        fp = 1.0;                      /* pa ja esta dentro de Cp(lambda, beta) */
+    } else {
+        lam_c    = LAMBDA_MIN;         /* nao usado no modelo 0 */
+        cp_atual = cp_;
+        fp = clamp(cos(pa_atual * M_PI / 180.0), 0.0, 1.0);
+    }
+    pm = pv * cp_atual * fp * fp_yaw;  /* sem curva de potencia: quem limita e o controlador (pitch/carga/freio) */
 
     /* ── PASSO 9: Dinamica do rotor ──────────────────────────────────────
        Equacao de Newton rotacional:
@@ -1235,11 +1294,23 @@ DLL_EXPORT void simular_planta(
     omega = rpm_atual * 2.0 * M_PI / 60.0;
     oref  = dmax(omega, 1.0);  /* evita divisao por zero */
 
-    ta  = pm / oref;           /* torque aerodinamico: T = P/omega */
-    /* Limite de torque na partida (ver CQ_MAX): vale no eixo do gerador */
-    tmax = 0.5 * rho * ar * (diametro_rotor_m / 2.0) * vr * vr * CQ_MAX
-           * fp * fp_yaw / RELACAO_TRANSMISSAO;
-    if(ta > tmax) ta = tmax;
+    if(usar_heier) {
+        /* Modelo 1: torque pelo coeficiente de torque Cq = Cp/lambda,
+           que nao diverge com o rotor parado (T = P/omega divergiria).
+             T_rotor = 0,5*rho*A*R*v^2*Cq    (refletido no gerador: /75)
+           Com o rotor parado e a pa em 0 grau, Cq ~ 0,007: o torque de
+           partida fica perto do nominal do gerador, como numa turbina
+           real (que parte devagar), e nao 20x acima. */
+        cq = cp_atual / lam_c;
+        if(cq > CQ_MAX) cq = CQ_MAX;
+        ta = 0.5 * rho * ar * raio_r * vr * vr * cq * fp_yaw / RELACAO_TRANSMISSAO;
+    } else {
+        ta  = pm / oref;           /* torque aerodinamico: T = P/omega */
+        /* Limite de torque na partida (ver CQ_MAX): vale no eixo do gerador */
+        tmax = 0.5 * rho * ar * raio_r * vr * vr * CQ_MAX
+               * fp * fp_yaw / RELACAO_TRANSMISSAO;
+        if(ta > tmax) ta = tmax;
+    }
     /* Torque da carga eletrica: carga 1,0 pu a 1500 rpm absorve a
        potencia nominal (pn) no eixo do gerador. */
     kcar = pn / ((RPM_NOM_GER * 2.0 * M_PI / 60.0) * RPM_NOM_GER);
@@ -1264,7 +1335,10 @@ DLL_EXPORT void simular_planta(
     /* Limite fisico de seguranca numerica: acima de 3x o limite de rpm a
        turbina estaria destruida; o valor e so um teto para a simulacao
        nao divergir. O alarme de sobrevelocidade dispara muito antes. */
-    if(rpm_atual > 3.0 * lrpm) rpm_atual = 3.0 * lrpm;
+    if(rpm_atual >= 3.0 * lrpm) {
+        rpm_atual = 3.0 * lrpm;
+        no_teto = 1;               /* avisado na mensagem de status (PASSO 14) */
+    }
 
     /* Sem cut-out automatico: o vento acima de cut_out_ms apenas ACENDE
        o alarme (informativo). Quem tira a turbina de operacao
@@ -1371,7 +1445,9 @@ DLL_EXPORT void simular_planta(
        Lida pelo LabVIEW via obter_textos().
     ─────────────────────────────────────────────────────────────────── */
     idx = (estado_atual >= 0 && estado_atual < N_EST) ? estado_atual : 0;
-    if      (out_alarme_cut_out        && *out_alarme_cut_out)
+    if      (no_teto)
+        snprintf(g_msg,256,"DISPARO: rotor no teto da simulacao (3x limite_rpm). Na pratica a turbina estaria destruida.");
+    else if (out_alarme_cut_out        && *out_alarme_cut_out)
         snprintf(g_msg,256,"ALERTA: vento acima do limite de operacao. Retire a turbina de operacao.");
     else if (out_alarme_sobrevelocidade && *out_alarme_sobrevelocidade)
         snprintf(g_msg,256,"ALERTA: RPM acima do limite. Aumente o freio.");
