@@ -291,4 +291,5 @@ Discutidas no TCC:
 
 ## Licença
 
-A definir pelo autor.
+[MIT](LICENSE): uso livre, inclusive comercial, para copiar, modificar e redistribuir,
+desde que o aviso de copyright e a licença acompanhem as cópias. O software é fornecido sem garantia.
